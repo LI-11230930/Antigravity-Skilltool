@@ -1,0 +1,11 @@
+{
+  "name": "skill-vault-pilot",
+  "displayName": "Skill Vault Pilot",
+  "description": "Categorized local Skill & Plugin vault with native sidebar/side-pane UI, 1-click project config generation, budget meter, and semi-automatic AI mount/prune proposals.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Skill Vault Pilot 面板，帮我为当前项目选配 Skill 和 Plugin",
+    "分析当前项目技术栈，提出按需 Skill/Plugin 挂载提案给我审批",
+    "检查当前项目的上下文预算占用，看看哪些 Skill/Plugin 可以裁剪"
+  ]
+}
