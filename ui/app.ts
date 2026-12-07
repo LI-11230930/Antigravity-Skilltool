@@ -16,6 +16,8 @@ type VaultItem = {
   skillCount: number;
   skillNames?: string[];
   hasMcp?: boolean;
+  mcpServerCount?: number;
+  mcpServerNames?: string[];
   hasHooks?: boolean;
   hasRules?: boolean;
   inGlobal: boolean;
@@ -25,10 +27,14 @@ type VaultItem = {
 type Budget = {
   totalChars: number;
   totalSkillCount: number;
+  builtinChars?: number;
+  builtinSkillCount?: number;
   globalChars: number;
   globalSkillCount: number;
   projectOnlyChars: number;
   projectOnlySkillCount: number;
+  activeMcpServers?: number;
+  activeOverlaps?: { skill: string; plugin: string; reason: string }[];
   safeLimit: number;
   maxLimit: number;
   percent: number;
@@ -70,6 +76,8 @@ type FullState = {
     vaultRoot: string;
     skills: VaultItem[];
     plugins: VaultItem[];
+    overlaps?: { skill: string; plugin: string; reason: string }[];
+    builtinSummary?: { skillCount: number; frontmatterChars: number };
     categories: {
       skill: { id: string; label: string }[];
       plugin: { id: string; label: string }[];
@@ -121,6 +129,9 @@ let newPresetName = '';
 let newCatKind: 'skill' | 'plugin' = 'skill';
 let newCatId = '';
 let newCatLabel = '';
+let remoteRepo = 'google/skills';
+let remoteSkillName = '';
+let remoteTargetCat = 'google-cloud';
 
 type ProposalDraft = {
   addSkills: Set<string>;
@@ -171,12 +182,16 @@ function computeLiveBudget(): Budget {
     return {
       totalChars: 0,
       totalSkillCount: 0,
+      builtinChars: 0,
+      builtinSkillCount: 0,
       globalChars: 0,
       globalSkillCount: 0,
       projectOnlyChars: 0,
       projectOnlySkillCount: 0,
-      safeLimit: 30000,
-      maxLimit: 40000,
+      activeMcpServers: 0,
+      activeOverlaps: [],
+      safeLimit: 38000,
+      maxLimit: 48000,
       percent: 0,
       level: 'healthy',
     };
@@ -186,6 +201,8 @@ function computeLiveBudget(): Budget {
   const gSkillSet = new Set(data.vault.globalSummary.globalSkills.map((s) => s.dirName));
   const gPluginSet = new Set(data.vault.globalSummary.globalPlugins.map((p) => p.dirName));
 
+  const builtinChars = data.vault.builtinSummary?.frontmatterChars || 0;
+  const builtinSkillCount = data.vault.builtinSummary?.skillCount || 0;
   const globalChars = data.vault.globalSummary.totalFrontmatterChars;
   const globalSkillCount = data.vault.globalSummary.skillCount + data.vault.globalSummary.pluginSkillCount;
 
@@ -206,18 +223,37 @@ function computeLiveBudget(): Budget {
     }
   }
 
-  const totalChars = globalChars + projectOnlyChars;
-  const totalSkillCount = globalSkillCount + projectOnlySkillCount;
+  let activeMcpServers = 0;
+  const countedMcp = new Set<string>();
+  for (const name of [...gPluginSet, ...selectedPlugins]) {
+    if (countedMcp.has(name)) continue;
+    countedMcp.add(name);
+    const p = pMap.get(name);
+    if (p?.mcpServerCount) activeMcpServers += p.mcpServerCount;
+  }
+
+  const activeSkillSet = new Set([...gSkillSet, ...selectedSkills]);
+  const activePluginSet = new Set([...gPluginSet, ...selectedPlugins]);
+  const activeOverlaps = (data.vault.overlaps || []).filter(
+    (ov) => activeSkillSet.has(ov.skill) && activePluginSet.has(ov.plugin)
+  );
+
+  const totalChars = builtinChars + globalChars + projectOnlyChars;
+  const totalSkillCount = builtinSkillCount + globalSkillCount + projectOnlySkillCount;
   const { safeChars, maxChars } = data.vault.limits;
   const percent = Math.min(200, Math.round((totalChars / safeChars) * 100));
   const level = totalChars > maxChars ? 'over' : totalChars > safeChars * 0.8 ? 'warning' : 'healthy';
   return {
     totalChars,
     totalSkillCount,
+    builtinChars,
+    builtinSkillCount,
     globalChars,
     globalSkillCount,
     projectOnlyChars,
     projectOnlySkillCount,
+    activeMcpServers,
+    activeOverlaps,
     safeLimit: safeChars,
     maxLimit: maxChars,
     percent,
@@ -337,16 +373,22 @@ function renderProjectTab(): string {
     <div class="panel budget-wrap">
       <div class="row between">
         <div class="row">
-          <strong>实际总上下文预算（全局 + 本项目）</strong>
+          <strong>实际总上下文预算（内置基线 + 全局 + 本项目）</strong>
           <span class="badge ${budget.level === 'over' ? 'danger' : budget.level === 'warning' ? 'warn' : 'ok'}">${budgetLabel}</span>
+          ${budget.activeMcpServers ? `<span class="badge">MCP 服务: ${budget.activeMcpServers}</span>` : ''}
         </div>
         <span style="font-size:12px;color:var(--fg-2);">
-          全局 <strong>${budget.globalChars.toLocaleString()}</strong> 字符 + 项目独有 <strong>${budget.projectOnlyChars.toLocaleString()}</strong> 字符 = <strong>${budget.totalChars.toLocaleString()}</strong> / ${budget.safeLimit.toLocaleString()} (${budget.percent}%)
+          内置 <strong>${(budget.builtinChars || 0).toLocaleString()}</strong> + 全局 <strong>${budget.globalChars.toLocaleString()}</strong> + 项目独有 <strong>${budget.projectOnlyChars.toLocaleString()}</strong> = <strong>${budget.totalChars.toLocaleString()}</strong> / ${budget.safeLimit.toLocaleString()} (${budget.percent}%)
         </span>
       </div>
       <div class="budget-bar">
         <div class="budget-fill ${budget.level}" style="width:${Math.min(100, budget.percent)}%"></div>
       </div>
+      ${
+        budget.activeOverlaps && budget.activeOverlaps.length > 0
+          ? `<div style="font-size:11.5px;color:var(--warn);">⚠ 检测到 ${budget.activeOverlaps.length} 组功能重叠（建议二选一省预算）：${budget.activeOverlaps.map((o) => escapeHtml(o.reason)).join('；')}</div>`
+          : ''
+      }
       ${
         budget.globalChars > 18000
           ? `<div style="font-size:11.5px;color:var(--warn);">提示：当前主要预算被全局副本占用（${budget.globalChars.toLocaleString()} 字符），可前往「分类仓库与全局清理」一键移出全局（Vault 保留备份且随时可恢复）。</div>`
@@ -426,10 +468,17 @@ function renderProjectTab(): string {
                     <div class="card-desc">${escapeHtml(item.description || '无描述')}</div>
                     <div class="card-meta">
                       <span>${item.frontmatterChars} 字符</span>
-                      ${item.hasMcp ? '<span class="badge">MCP</span>' : ''}
+                      ${item.hasMcp ? `<span class="badge">MCP${item.mcpServerCount ? `×${item.mcpServerCount}` : ''}</span>` : ''}
                       ${item.hasHooks ? '<span class="badge">Hook</span>' : ''}
                       ${item.hasRules ? '<span class="badge">Rule</span>' : ''}
                       ${item.inGlobal ? '<span class="badge warn">全局仍存在</span>' : ''}
+                      ${
+                        budget.activeOverlaps?.some(
+                          (o) => (item.kind === 'skill' && o.skill === item.dirName) || (item.kind === 'plugin' && o.plugin === item.dirName)
+                        )
+                          ? '<span class="badge warn">功能重叠</span>'
+                          : ''
+                      }
                     </div>
                   </div>`;
                 })
@@ -539,6 +588,18 @@ function renderVaultTab(): string {
         <div style="font-size:11.5px;color:var(--fg-2);">${escapeHtml(data.vault.vaultRoot)} · 共 ${data.vault.skills.length} 条技能 / ${data.vault.plugins.length} 个插件</div>
       </div>
       <button class="btn primary" id="btn-sync-global" ${busy ? 'disabled' : ''}>从全局同步新增项到仓库</button>
+    </div>
+
+    <div class="section-title" style="margin-top:12px;"><span>在线安装远程技能直入 Vault（不污染全局 · 自动兼容 OpenSSL 代理）</span></div>
+    <div class="panel row">
+      <input id="remote-repo" type="text" placeholder="GitHub 仓库 (如 google/skills)" value="${escapeHtml(remoteRepo)}" style="width:180px;" />
+      <input id="remote-skill" type="text" placeholder="技能名称 (如 firebase-basics)" value="${escapeHtml(remoteSkillName)}" style="width:190px;" />
+      <select id="remote-cat">
+        ${data.vault.categories.skill
+          .map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === remoteTargetCat ? 'selected' : ''}>放入分类: ${escapeHtml(c.label)}</option>`)
+          .join('')}
+      </select>
+      <button class="btn primary sm" id="btn-install-remote" ${busy ? 'disabled' : ''}>拉取到仓库</button>
     </div>
 
     <div class="section-title" style="margin-top:12px;">
@@ -957,6 +1018,29 @@ function bindEvents() {
         showToast(`已拒绝提案 #${id}`);
       }
     });
+  });
+
+  const rRepoEl = document.getElementById('remote-repo') as HTMLInputElement | null;
+  rRepoEl?.addEventListener('input', () => { remoteRepo = rRepoEl.value; });
+  const rSkillEl = document.getElementById('remote-skill') as HTMLInputElement | null;
+  rSkillEl?.addEventListener('input', () => { remoteSkillName = rSkillEl.value; });
+  const rCatEl = document.getElementById('remote-cat') as HTMLSelectElement | null;
+  rCatEl?.addEventListener('change', () => { remoteTargetCat = rCatEl.value; });
+
+  document.getElementById('btn-install-remote')?.addEventListener('click', async () => {
+    if (!remoteRepo.trim() || !remoteSkillName.trim()) return showToast('请填写 GitHub 仓库与技能名称');
+    showToast(`正在从 ${remoteRepo.trim()} 拉取 ${remoteSkillName.trim()}...`);
+    const res = await callTool('app_install_remote_skill', {
+      repo: remoteRepo.trim(),
+      skillName: remoteSkillName.trim(),
+      category: remoteTargetCat,
+      projectPath: projectPathInput || undefined,
+    });
+    if (res?.vault) {
+      remoteSkillName = '';
+      applyPayload(res, false);
+      showToast(`已安装 ${res.installResult?.dirName} 到分类 ${res.installResult?.category}`);
+    }
   });
 
   document.getElementById('btn-sync-global')?.addEventListener('click', async () => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFile } from 'node:child_process';
 
 export const HOME_DIR = os.homedir();
 export const VAULT_ROOT = path.join(HOME_DIR, '.gemini', 'skill-vault');
@@ -8,6 +9,7 @@ export const VAULT_SKILLS_DIR = path.join(VAULT_ROOT, 'skills');
 export const VAULT_PLUGINS_DIR = path.join(VAULT_ROOT, 'plugins');
 export const GLOBAL_SKILLS_DIR = path.join(HOME_DIR, '.gemini', 'config', 'skills');
 export const GLOBAL_PLUGINS_DIR = path.join(HOME_DIR, '.gemini', 'config', 'plugins');
+export const BUILTIN_SKILLS_DIR = path.join(HOME_DIR, '.gemini', 'antigravity', 'builtin', 'skills');
 export const STATE_FILE = path.join(VAULT_ROOT, 'state.json');
 
 export const CORE_GLOBAL_PLUGINS = new Set([
@@ -17,9 +19,14 @@ export const CORE_GLOBAL_PLUGINS = new Set([
   'dsh-toolkit',
 ]);
 
-// Effective combined (global + project) metadata character budget (leaves headroom for built-in skills)
-export const BUDGET_SAFE_CHARS = 30000;
-export const BUDGET_MAX_CHARS = 40000;
+// Effective combined (builtin + global + project) metadata character budget
+export const BUDGET_SAFE_CHARS = 38000;
+export const BUDGET_MAX_CHARS = 48000;
+
+export const KNOWN_OVERLAP_PAIRS = [
+  ['gemini-api', 'gemini-api'],
+  ['retrieving-developer-knowledge', 'google-developer-knowledge'],
+];
 
 export const CATEGORY_LABELS = {
   'google-cloud': 'Google Cloud 与 AI',
@@ -246,6 +253,16 @@ export function scanVault() {
         totalChars += fm.frontmatterChars;
         skillNames.push(fm.name || path.basename(path.dirname(sf)));
       }
+      const mcpPath = path.join(pluginDir, 'mcp_config.json');
+      let mcpServerNames = [];
+      if (fs.existsSync(mcpPath)) {
+        try {
+          const mcpJson = JSON.parse(stripBom(fs.readFileSync(mcpPath, 'utf8')));
+          if (mcpJson?.mcpServers && typeof mcpJson.mcpServers === 'object') {
+            mcpServerNames = Object.keys(mcpJson.mcpServers);
+          }
+        } catch { /* ignore */ }
+      }
       plugins.push({
         kind: 'plugin',
         id: `plugin:${dirName}`,
@@ -257,7 +274,9 @@ export function scanVault() {
         frontmatterChars: totalChars,
         skillCount: skillFiles.length,
         skillNames,
-        hasMcp: fs.existsSync(path.join(pluginDir, 'mcp_config.json')),
+        hasMcp: mcpServerNames.length > 0 || fs.existsSync(mcpPath),
+        mcpServerCount: mcpServerNames.length,
+        mcpServerNames,
         hasHooks: fs.existsSync(path.join(pluginDir, 'hooks.json')),
         hasRules: fs.existsSync(path.join(pluginDir, 'rules')),
         inGlobal: globalPluginSet.has(dirName),
@@ -306,6 +325,31 @@ export function scanVault() {
   skills.sort((a, b) => a.category.localeCompare(b.category) || a.dirName.localeCompare(b.dirName));
   plugins.sort((a, b) => a.category.localeCompare(b.category) || a.dirName.localeCompare(b.dirName));
 
+  // Scan Antigravity built-in skills baseline
+  const builtinFiles = findSkillMdFiles(BUILTIN_SKILLS_DIR, 2);
+  let builtinChars = 0;
+  for (const bf of builtinFiles) {
+    builtinChars += parseSkillFrontmatter(bf).frontmatterChars;
+  }
+
+  // Detect overlaps between standalone Vault skills and Vault plugins
+  const overlaps = [];
+  for (const s of skills) {
+    for (const p of plugins) {
+      const exactMatch = (p.skillNames || []).includes(s.name) || (p.skillNames || []).includes(s.dirName);
+      const knownPair = KNOWN_OVERLAP_PAIRS.some(([sn, pn]) => sn === s.dirName && pn === p.dirName);
+      if (exactMatch || knownPair) {
+        overlaps.push({
+          skill: s.dirName,
+          plugin: p.dirName,
+          reason: exactMatch
+            ? `独立技能 ${s.dirName} 与插件 ${p.dirName} 内置技能重名`
+            : `独立技能 ${s.dirName} 与插件 ${p.dirName} 功能高度重叠`,
+        });
+      }
+    }
+  }
+
   const customSkillCatIds = customMeta.customCategories.skill.map((c) => c.id);
   const customPluginCatIds = customMeta.customCategories.plugin.map((c) => c.id);
 
@@ -313,6 +357,11 @@ export function scanVault() {
     vaultRoot: VAULT_ROOT,
     skills,
     plugins,
+    overlaps,
+    builtinSummary: {
+      skillCount: builtinFiles.length,
+      frontmatterChars: builtinChars,
+    },
     categories: {
       skill: [
         ...new Set([
@@ -498,4 +547,59 @@ export function restoreItemToGlobal(kind, dirName) {
     fs.cpSync(inVault.absPath, target, { recursive: true });
     return { restored: true, kind: 'plugin', dirName: safeName };
   }
+}
+
+export function installRemoteSkillToVault(repo, skillName, targetCategory = 'uncategorized') {
+  const safeRepo = (repo || '').trim();
+  const safeSkill = sanitizeSegment(skillName);
+  const safeCat = sanitizeSegment(targetCategory);
+  if (!safeRepo || !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(safeRepo)) {
+    return Promise.reject(new Error('仓库格式应为 owner/repo，例如 google/skills 或 anthropics/skills'));
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'svp-remote-'));
+  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.sslBackend',
+    GIT_CONFIG_VALUE_0: 'openssl',
+  };
+
+  return new Promise((resolve, reject) => {
+    execFile(
+      npxCmd,
+      ['skills', 'add', safeRepo, '-a', 'antigravity', '-y', '--copy', '-s', safeSkill],
+      { cwd: tmpDir, env, timeout: 120000, shell: process.platform === 'win32' },
+      (err, stdout, stderr) => {
+        try {
+          if (err) {
+            return reject(new Error(`安装失败: ${(stderr || stdout || err.message).slice(-300)}`));
+          }
+          // Locate installed skill folder inside tmpDir/.agents/skills/<skill> or nested
+          const found = findSkillMdFiles(tmpDir, 4).find(
+            (f) => path.basename(path.dirname(f)).toLowerCase() === safeSkill.toLowerCase()
+          );
+          if (!found) {
+            return reject(new Error(`未在下载结果中找到技能 ${safeSkill}`));
+          }
+          const fetchedDir = path.dirname(found);
+          const dstCatDir = path.join(VAULT_SKILLS_DIR, safeCat);
+          fs.mkdirSync(dstCatDir, { recursive: true });
+          const dstDir = path.join(dstCatDir, safeSkill);
+          if (fs.existsSync(dstDir)) fs.rmSync(dstDir, { recursive: true, force: true });
+          fs.cpSync(fetchedDir, dstDir, { recursive: true });
+          resolve({
+            installed: true,
+            repo: safeRepo,
+            dirName: safeSkill,
+            category: safeCat,
+            vaultPath: `~/.gemini/skill-vault/skills/${safeCat}/${safeSkill}`,
+          });
+        } finally {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+    );
+  });
 }

@@ -30,21 +30,20 @@ Meanwhile:
 - Pure mouse & keyboard workflow: search, filter by category, toggle checkboxes, apply presets, and generate project configs with one click.
 
 ### 2. Categorized Local Vault for BOTH Skills & Plugins (`~/.gemini/skill-vault/`)
-- Organizes both standalone **Skills** and Antigravity **Plugins** into clean category folders (`google-cloud`, `documents`, `design-creative`, `science-bio`, `dev-media`, etc.).
-- Live **recategorization** right from a dropdown menu in the UI.
-- **Zero-copy project mounting**: writes lightweight `.agents/skills.json` and `.agents/plugins.json` pointers (`include_only`) referencing `~/.gemini/skill-vault/...`—opening 100 projects never duplicates skill files.
+- Organizes both standalone **Skills** and Antigravity **Plugins** into clean category folders (`google-cloud`, `documents`, `design-creative`, `science-bio`, `dev-media`, or **your own custom categories**).
+- Live **recategorization** right from a dropdown menu—automatically syncs `.agents/skills.json` & `.agents/plugins.json` references across all managed projects.
+- **In-UI Online Install (`skills.sh`)**: Pull remote skills from GitHub (e.g., `google/skills`, `anthropics/skills`) directly into any Vault category without polluting global config (with Windows OpenSSL proxy compatibility built in).
+- **Zero-copy project mounting** + **Native OS Folder Picker** + **Custom Presets**: save and reuse your own favorite Skill/Plugin combinations with one click.
 
-### 3. Combined Context Budget Meter (Global + Project)
-- Tracks **real effective metadata usage** (`Active Global + Project-Only = Effective Total`) instead of hiding global bloat.
+### 3. Combined Context Budget Meter (Built-in Baseline + Global + Project) & Overlap Alerts
+- Tracks **real effective metadata usage** (`Built-in Baseline + Active Global + Project-Only = Effective Total`) plus active **MCP server count**.
+- **Overlap Detection**: Automatically flags duplicate/overlapping standalone Skill + Plugin pairs (e.g., `gemini-api` skill vs `gemini-api` plugin) so you never waste double budget.
 - Color-coded health alerts (`Healthy` / `Warning` / `Over`) immediately reveal whether global items are clogging your context window.
 
-### 4. Semi-Automatic AI Orchestration (Project Inspect + On-Demand Mount + Global/Project Prune)
-- Hand any project to Antigravity AI: it calls `project_inspect`, `vault_search`, and `project_budget_status` without loading 100+ skills into the prompt.
-- AI submits a structured proposal (`project_propose_changes`) that can **simultaneously**:
-  - **Mount** needed Skills & Plugins for the project;
-  - **Unmount** finished-phase project items;
-  - **Prune unrelated global Skills & Plugins** (moving them off global config while keeping Vault backups intact) to immediately reclaim context budget.
-- **Human-in-the-loop safety**: AI never silently overwrites configs—every proposal appears in the **AI Proposals** tab with before/after budget comparison for your **1-click Approve / Reject**.
+### 4. Semi-Automatic AI Orchestration (Monorepo Inspect + On-Demand Mount + Global/Project Prune)
+- **3-level Monorepo Stack Detection**: Automatically scans subdirectories (`frontend/`, `desktop/`, `deploy/`, `src/`, `extensions/`, etc.) for Node.js, Python, Cloudflare Workers, Firebase, Gemini SDK, Browser Extensions, Office & Bio files.
+- AI submits a structured proposal (`project_propose_changes`) that can **simultaneously** mount needed items, unmount finished-phase project items, and **non-destructively prune unrelated global Skills & Plugins**.
+- **Granular Per-Item Approval**: Every item in a pending proposal has its own checkbox—uncheck anything you don't want before clicking **Approve & Apply**.
 
 ### 5. Non-Destructive Protection & 1-Click Rollback
 - **Strict Vault Verification**: Global removal is blocked unless a verified backup exists in `~/.gemini/skill-vault/`.

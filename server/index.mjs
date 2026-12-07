@@ -12,6 +12,7 @@ import {
   cleanupGlobalPluginCopy,
   cleanupGlobalBatch,
   restoreItemToGlobal,
+  installRemoteSkillToVault,
 } from './vault.mjs';
 import {
   loadState,
@@ -493,6 +494,28 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: { cat, ...payload },
+    };
+  }
+);
+
+server.registerTool(
+  'app_install_remote_skill',
+  {
+    title: 'Install Remote Skill from skills.sh/GitHub into Vault',
+    inputSchema: {
+      repo: z.string(),
+      skillName: z.string(),
+      category: z.string().optional(),
+      projectPath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repo, skillName, category, projectPath }) => {
+    const installResult = await installRemoteSkillToVault(repo, skillName, category || 'uncategorized');
+    const payload = buildFullState(projectPath);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { installResult, ...payload },
     };
   }
 );

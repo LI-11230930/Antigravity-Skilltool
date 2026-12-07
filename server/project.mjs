@@ -142,8 +142,25 @@ export function calculateBudget(selectedSkills, selectedPlugins, vaultData, glob
     projectConsumers.push({ kind: 'plugin', dirName: name, chars: item.frontmatterChars, skillCount: item.skillCount });
   }
 
-  const totalChars = globalChars + projectOnlyChars;
-  const totalSkillCount = globalSkillCount + projectOnlySkillCount;
+  const builtinChars = vaultData.builtinSummary?.frontmatterChars || 0;
+  const builtinSkillCount = vaultData.builtinSummary?.skillCount || 0;
+  const totalChars = builtinChars + globalChars + projectOnlyChars;
+  const totalSkillCount = builtinSkillCount + globalSkillCount + projectOnlySkillCount;
+
+  let activeMcpServers = 0;
+  const countedMcpPlugins = new Set();
+  for (const name of [...activeGlobalPlugins, ...selectedPlugins]) {
+    if (countedMcpPlugins.has(name)) continue;
+    countedMcpPlugins.add(name);
+    const p = pluginMap.get(name);
+    if (p?.mcpServerCount) activeMcpServers += p.mcpServerCount;
+  }
+
+  const activeSkillSet = new Set([...activeGlobalSkills, ...selectedSkills]);
+  const activePluginSet = new Set([...activeGlobalPlugins, ...selectedPlugins]);
+  const activeOverlaps = (vaultData.overlaps || []).filter(
+    (ov) => activeSkillSet.has(ov.skill) && activePluginSet.has(ov.plugin)
+  );
 
   globalConsumers.sort((a, b) => b.chars - a.chars);
   projectConsumers.sort((a, b) => b.chars - a.chars);
@@ -156,12 +173,16 @@ export function calculateBudget(selectedSkills, selectedPlugins, vaultData, glob
   return {
     totalChars,
     totalSkillCount,
+    builtinChars,
+    builtinSkillCount,
     globalChars,
     globalSkillCount,
     projectOnlyChars,
     projectOnlySkillCount,
     projectRawChars,
     projectRawSkillCount,
+    activeMcpServers,
+    activeOverlaps,
     safeLimit: BUDGET_SAFE_CHARS,
     maxLimit: BUDGET_MAX_CHARS,
     percent,
