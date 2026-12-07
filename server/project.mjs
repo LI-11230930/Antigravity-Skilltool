@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import {
   STATE_FILE,
+  VAULT_SKILLS_DIR,
+  VAULT_PLUGINS_DIR,
   BUDGET_SAFE_CHARS,
   BUDGET_MAX_CHARS,
   ensureVaultDirs,
@@ -15,7 +18,13 @@ import {
 export function loadState() {
   ensureVaultDirs();
   if (!fs.existsSync(STATE_FILE)) {
-    return { recentProjects: [], proposals: [], history: [] };
+    return {
+      recentProjects: [],
+      proposals: [],
+      history: [],
+      customPresets: [],
+      customCategories: { skill: [], plugin: [] },
+    };
   }
   try {
     const parsed = JSON.parse(stripBom(fs.readFileSync(STATE_FILE, 'utf8')));
@@ -23,9 +32,20 @@ export function loadState() {
       recentProjects: Array.isArray(parsed.recentProjects) ? parsed.recentProjects : [],
       proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
       history: Array.isArray(parsed.history) ? parsed.history : [],
+      customPresets: Array.isArray(parsed.customPresets) ? parsed.customPresets : [],
+      customCategories: {
+        skill: Array.isArray(parsed.customCategories?.skill) ? parsed.customCategories.skill : [],
+        plugin: Array.isArray(parsed.customCategories?.plugin) ? parsed.customCategories.plugin : [],
+      },
     };
   } catch {
-    return { recentProjects: [], proposals: [], history: [] };
+    return {
+      recentProjects: [],
+      proposals: [],
+      history: [],
+      customPresets: [],
+      customCategories: { skill: [], plugin: [] },
+    };
   }
 }
 
@@ -341,79 +361,200 @@ export function rollbackProject(projectPath, historyId, vaultData) {
   return readProjectConfig(rec.projectPath, vaultData);
 }
 
+const IGNORED_SCAN_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'dist',
+  'build',
+  '.next',
+  '.turbo',
+  'target',
+  'out',
+  'coverage',
+  '.agents',
+  '.workbuddy',
+  '.tmp',
+  '.tmp2',
+]);
+
+function walkProjectFiles(rootDir, maxDepth = 3) {
+  const files = [];
+  const dirs = [];
+  function walk(current, depth) {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const lower = ent.name.toLowerCase();
+      if (ent.isDirectory()) {
+        if (IGNORED_SCAN_DIRS.has(lower) || lower.startsWith('.venv')) continue;
+        const full = path.join(current, ent.name);
+        dirs.push({ name: lower, full, rel: path.relative(rootDir, full) });
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const full = path.join(current, ent.name);
+        files.push({
+          name: lower,
+          ext: path.extname(lower),
+          full,
+          rel: path.relative(rootDir, full),
+        });
+      }
+    }
+  }
+  walk(rootDir, 0);
+  return { files, dirs };
+}
+
 export function inspectProject(projectPath, vaultData) {
   const norm = normalizeProjectPath(projectPath);
   if (!norm || !fs.existsSync(norm) || !fs.statSync(norm).isDirectory()) {
     throw new Error(`项目目录不存在: ${norm || projectPath}`);
   }
 
-  const entries = fs.readdirSync(norm, { withFileTypes: true });
-  const fileNames = new Set(entries.map((e) => e.name.toLowerCase()));
-  const signals = [];
+  const { files, dirs } = walkProjectFiles(norm, 3);
+  const fileNames = new Set(files.map((f) => f.name));
+  const dirNames = new Set(dirs.map((d) => d.name));
+  const exts = new Set(files.map((f) => f.ext));
+
+  const signals = new Set();
   const recSkills = new Set();
   const recPlugins = new Set();
 
-  let pkgDeps = {};
-  if (fileNames.has('package.json')) {
-    signals.push('Node.js / package.json');
-    const pkg = readJsonSafe(path.join(norm, 'package.json'));
+  // Merge all package.json dependencies across root + subdirectories (monorepo support)
+  let allDepsText = '';
+  for (const f of files.filter((x) => x.name === 'package.json')) {
+    signals.add(f.rel === 'package.json' ? 'Node.js / package.json' : `Node.js (${path.dirname(f.rel)})`);
+    const pkg = readJsonSafe(f.full);
     if (pkg) {
-      pkgDeps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+      allDepsText += ' ' + Object.keys(deps).join(' ').toLowerCase();
     }
   }
-  const depNames = Object.keys(pkgDeps).join(' ').toLowerCase();
 
-  if (fileNames.has('firebase.json') || fileNames.has('.firebaserc') || depNames.includes('firebase')) {
-    signals.push('Firebase');
+  // Merge Python pyproject.toml & requirements*.txt across subdirectories
+  let pyText = '';
+  for (const f of files.filter((x) => x.name === 'pyproject.toml' || (x.name.startsWith('requirements') && x.ext === '.txt'))) {
+    signals.add(f.rel === f.name ? `Python (${f.name})` : `Python (${path.dirname(f.rel)})`);
+    try {
+      pyText += ' ' + fs.readFileSync(f.full, 'utf8').toLowerCase();
+    } catch { /* ignore */ }
+  }
+
+  // Check browser extension manifest.json
+  for (const f of files.filter((x) => x.name === 'manifest.json')) {
+    const mf = readJsonSafe(f.full);
+    if (mf && (mf.manifest_version === 2 || mf.manifest_version === 3)) {
+      signals.add(`Browser Extension (${path.dirname(f.rel) || 'root'})`);
+      recPlugins.add('chrome-devtools-plugin');
+    }
+  }
+
+  const combinedText = `${allDepsText} ${pyText}`;
+
+  if (fileNames.has('firebase.json') || fileNames.has('.firebaserc') || combinedText.includes('firebase')) {
+    signals.add('Firebase');
     recSkills.add('firebase-basics');
     recSkills.add('finding-google-skills');
   }
-  if (fileNames.has('wrangler.toml') || fileNames.has('wrangler.jsonc') || fileNames.has('wrangler.json') || depNames.includes('cloudflare') || depNames.includes('wrangler')) {
-    signals.push('Cloudflare Workers');
+  if (
+    fileNames.has('wrangler.toml') ||
+    fileNames.has('wrangler.jsonc') ||
+    fileNames.has('wrangler.json') ||
+    combinedText.includes('cloudflare') ||
+    combinedText.includes('wrangler')
+  ) {
+    signals.add('Cloudflare Workers');
     recPlugins.add('cloudflare');
   }
-  if (fileNames.has('dockerfile') || fileNames.has('cloudbuild.yaml') || depNames.includes('@google-cloud/')) {
-    signals.push('Google Cloud / Container');
+  if (
+    fileNames.has('dockerfile') ||
+    fileNames.has('cloudbuild.yaml') ||
+    combinedText.includes('@google-cloud/') ||
+    combinedText.includes('google-cloud-')
+  ) {
+    signals.add('Google Cloud / Container');
     recSkills.add('cloud-run-basics');
     recSkills.add('google-cloud-recipe-auth');
     recSkills.add('google-cloud-storage-basics');
   }
-  if (depNames.includes('@google/genai') || depNames.includes('generative-ai')) {
-    signals.push('Gemini SDK');
+  if (
+    combinedText.includes('@google/genai') ||
+    combinedText.includes('google-genai') ||
+    combinedText.includes('google-generativeai') ||
+    combinedText.includes('generative-ai')
+  ) {
+    signals.add('Gemini SDK');
     recPlugins.add('gemini-api');
   }
-  if (depNames.includes('@anthropic-ai/sdk')) {
-    signals.push('Anthropic Claude SDK');
+  if (combinedText.includes('@anthropic-ai/sdk') || /\banthropic\b/.test(combinedText)) {
+    signals.add('Anthropic Claude SDK');
     recSkills.add('claude-api');
   }
-  if (depNames.includes('@modelcontextprotocol/sdk')) {
-    signals.push('MCP Server');
+  if (combinedText.includes('@modelcontextprotocol/sdk') || combinedText.includes('fastmcp')) {
+    signals.add('MCP Server');
     recSkills.add('mcp-builder');
   }
-  if (depNames.includes('react') || depNames.includes('next') || depNames.includes('vite') || depNames.includes('vue') || fileNames.has('index.html')) {
-    signals.push('Web Frontend');
+  if (
+    combinedText.includes('electron') ||
+    combinedText.includes('react') ||
+    combinedText.includes('next') ||
+    combinedText.includes('vite') ||
+    combinedText.includes('vue') ||
+    fileNames.has('index.html')
+  ) {
+    signals.add(combinedText.includes('electron') ? 'Web Frontend / Electron' : 'Web Frontend');
     recSkills.add('frontend-design');
     recPlugins.add('chrome-devtools-plugin');
   }
-  if (fileNames.has('projectsettings') && fileNames.has('assets')) {
-    signals.push('Unity Project');
+  if (combinedText.includes('tianyancha') || files.some((f) => f.name.includes('company_check') || f.name.includes('tianyancha'))) {
+    signals.add('企业风控 / 天眼查');
+    recSkills.add('天眼一下');
+  }
+  if (dirNames.has('projectsettings') && dirNames.has('assets')) {
+    signals.add('Unity Project');
     recPlugins.add('unity');
   }
-  const exts = new Set(entries.filter((e) => e.isFile()).map((e) => path.extname(e.name).toLowerCase()));
-  if (exts.has('.docx')) { signals.push('Word 文档'); recSkills.add('docx'); }
-  if (exts.has('.xlsx') || exts.has('.csv')) { signals.push('Excel/表格'); recSkills.add('xlsx'); }
-  if (exts.has('.pptx')) { signals.push('PPT 演示文稿'); recSkills.add('pptx'); }
-  if (exts.has('.pdf')) { signals.push('PDF 文档'); recSkills.add('pdf'); }
+  if (exts.has('.docx') || combinedText.includes('python-docx') || combinedText.includes('docx')) {
+    signals.add('Word 文档');
+    recSkills.add('docx');
+  }
+  if (exts.has('.xlsx') || combinedText.includes('openpyxl') || combinedText.includes('xlsx')) {
+    signals.add('Excel 表格');
+    recSkills.add('xlsx');
+  }
+  if (exts.has('.pptx') || combinedText.includes('python-pptx')) {
+    signals.add('PPT 演示文稿');
+    recSkills.add('pptx');
+  }
+  if (
+    exts.has('.pdf') ||
+    combinedText.includes('pypdf') ||
+    combinedText.includes('pdfplumber') ||
+    combinedText.includes('weasyprint') ||
+    combinedText.includes('reportlab') ||
+    combinedText.includes('pdf-lib')
+  ) {
+    signals.add('PDF 文档处理');
+    recSkills.add('pdf');
+  }
   if (exts.has('.pdb') || exts.has('.cif') || exts.has('.mmcif')) {
-    signals.push('3D 生物分子结构');
+    signals.add('3D 生物分子结构');
     recPlugins.add('structural-biology');
   }
   if (exts.has('.vcf') || exts.has('.bed') || exts.has('.fasta') || exts.has('.fa')) {
-    signals.push('基因组/序列数据');
+    signals.add('基因组/序列数据');
     recPlugins.add('genomics');
   }
-  if (exts.has('.sdf') || exts.has('.mol') || exts.has('.smi')) {
-    signals.push('化学分子数据');
+  if (exts.has('.sdf') || exts.has('.mol') || exts.has('.smi') || combinedText.includes('rdkit')) {
+    signals.add('化学分子数据');
     recPlugins.add('chemistry');
   }
 
@@ -423,12 +564,103 @@ export function inspectProject(projectPath, vaultData) {
 
   return {
     projectPath: norm,
-    detectedSignals: signals,
+    detectedSignals: [...signals],
     recommendedSkills: validSkills,
     recommendedPlugins: validPlugins,
     currentConfig: current,
     recommendedBudget: calculateBudget(validSkills, validPlugins, vaultData),
   };
+}
+
+export function syncProjectRefsAfterRecategorize(kind, dirName, vaultData) {
+  const state = loadState();
+  const updatedProjects = [];
+  for (const proj of state.recentProjects) {
+    if (!fs.existsSync(proj)) continue;
+    const cfg = readProjectConfig(proj, vaultData);
+    const affected =
+      (kind === 'skill' && cfg.skills.includes(dirName)) ||
+      (kind === 'plugin' && cfg.plugins.includes(dirName));
+    if (!affected) continue;
+    writeProjectConfig(proj, cfg.skills, cfg.plugins, vaultData, `自动同步分类移动: ${dirName}`);
+    updatedProjects.push(proj);
+  }
+  return updatedProjects;
+}
+
+export function saveCustomPreset({ name, description = '', skills = [], plugins = [] }) {
+  const trimmed = (name || '').trim();
+  if (!trimmed) throw new Error('预设名称不能为空');
+  const state = loadState();
+  const id = 'custom-' + crypto.randomUUID().slice(0, 8);
+  const preset = {
+    id,
+    name: trimmed,
+    description: description.trim() || `自定义预设 (${skills.length} 技能, ${plugins.length} 插件)`,
+    skills: [...new Set(skills)],
+    plugins: [...new Set(plugins)],
+  };
+  state.customPresets.push(preset);
+  saveState(state);
+  return preset;
+}
+
+export function deleteCustomPreset(id) {
+  const state = loadState();
+  const before = state.customPresets.length;
+  state.customPresets = state.customPresets.filter((p) => p.id !== id);
+  saveState(state);
+  return { deleted: state.customPresets.length < before, id };
+}
+
+export function createCustomCategory(kind, id, label) {
+  const cleanId = (id || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+  if (!cleanId) throw new Error('分类 ID 只能包含字母、数字、连字符或下划线');
+  const cleanLabel = (label || cleanId).trim();
+  const baseDir = kind === 'plugin' ? VAULT_PLUGINS_DIR : VAULT_SKILLS_DIR;
+  fs.mkdirSync(path.join(baseDir, cleanId), { recursive: true });
+
+  const state = loadState();
+  const list = kind === 'plugin' ? state.customCategories.plugin : state.customCategories.skill;
+  const existing = list.find((c) => c.id === cleanId);
+  if (existing) existing.label = cleanLabel;
+  else list.push({ id: cleanId, label: cleanLabel });
+  saveState(state);
+  return { kind, id: cleanId, label: cleanLabel };
+}
+
+export function pickFolderNative() {
+  return new Promise((resolve) => {
+    if (process.platform === 'win32') {
+      const psScript = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$f = New-Object System.Windows.Forms.Form',
+        '$f.TopMost = $true',
+        '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+        '$d.Description = "选择目标项目文件夹 (Skill Vault Pilot)"',
+        '$d.UseDescriptionForTitle = $true',
+        'if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
+      ].join('; ');
+      execFile('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], { timeout: 60000 }, (err, stdout) => {
+        if (err) return resolve({ cancelled: true, path: '', error: err.message });
+        const picked = (stdout || '').trim();
+        resolve({ cancelled: !picked, path: picked });
+      });
+    } else if (process.platform === 'darwin') {
+      execFile('osascript', ['-e', 'POSIX path of (choose folder with prompt "Select Project Folder")'], { timeout: 60000 }, (err, stdout) => {
+        if (err) return resolve({ cancelled: true, path: '' });
+        const picked = (stdout || '').trim();
+        resolve({ cancelled: !picked, path: picked });
+      });
+    } else {
+      execFile('zenity', ['--file-selection', '--directory', '--title=Select Project Folder'], { timeout: 60000 }, (err, stdout) => {
+        if (err) return resolve({ cancelled: true, path: '' });
+        const picked = (stdout || '').trim();
+        resolve({ cancelled: !picked, path: picked });
+      });
+    }
+  });
 }
 
 export function createProposal(
@@ -513,14 +745,21 @@ export function resolveProposal(proposalId, approve, overrides, vaultData) {
     return { proposal: prop, applied: false };
   }
 
-  // Execute non-destructive global pruning (Vault backup strictly verified inside cleanupGlobal*Copy)
+  // Execute non-destructive global pruning (respecting granular overrides if provided)
+  const pruneSkillsList = Array.isArray(overrides?.pruneGlobalSkills)
+    ? overrides.pruneGlobalSkills
+    : prop.pruneGlobalSkills || [];
+  const prunePluginsList = Array.isArray(overrides?.pruneGlobalPlugins)
+    ? overrides.pruneGlobalPlugins
+    : prop.pruneGlobalPlugins || [];
+
   const actuallyPrunedSkills = [];
-  for (const s of prop.pruneGlobalSkills || []) {
+  for (const s of pruneSkillsList) {
     const res = cleanupGlobalSkillCopy(s);
     if (res.removed) actuallyPrunedSkills.push(s);
   }
   const actuallyPrunedPlugins = [];
-  for (const p of prop.pruneGlobalPlugins || []) {
+  for (const p of prunePluginsList) {
     const res = cleanupGlobalPluginCopy(p);
     if (res.removed) actuallyPrunedPlugins.push(p);
   }
@@ -528,8 +767,31 @@ export function resolveProposal(proposalId, approve, overrides, vaultData) {
   prop.status = 'approved';
   saveState(state);
 
-  const finalSkills = Array.isArray(overrides?.skills) ? overrides.skills : prop.resultingSkills;
-  const finalPlugins = Array.isArray(overrides?.plugins) ? overrides.plugins : prop.resultingPlugins;
+  let finalSkills;
+  let finalPlugins;
+  if (Array.isArray(overrides?.skills) || Array.isArray(overrides?.plugins)) {
+    finalSkills = Array.isArray(overrides?.skills) ? overrides.skills : prop.resultingSkills;
+    finalPlugins = Array.isArray(overrides?.plugins) ? overrides.plugins : prop.resultingPlugins;
+  } else if (
+    Array.isArray(overrides?.addSkills) ||
+    Array.isArray(overrides?.removeSkills) ||
+    Array.isArray(overrides?.addPlugins) ||
+    Array.isArray(overrides?.removePlugins)
+  ) {
+    const cur = readProjectConfig(prop.projectPath, vaultData);
+    const sSet = new Set(cur.skills);
+    for (const s of overrides.addSkills || []) sSet.add(s);
+    for (const s of overrides.removeSkills || []) sSet.delete(s);
+    const pSet = new Set(cur.plugins);
+    for (const p of overrides.addPlugins || []) pSet.add(p);
+    for (const p of overrides.removePlugins || []) pSet.delete(p);
+    finalSkills = [...sSet];
+    finalPlugins = [...pSet];
+  } else {
+    finalSkills = prop.resultingSkills;
+    finalPlugins = prop.resultingPlugins;
+  }
+
   const result = writeProjectConfig(
     prop.projectPath,
     finalSkills,

@@ -166,8 +166,31 @@ function listDirNames(dir) {
   }
 }
 
+export function loadCustomMeta() {
+  if (!fs.existsSync(STATE_FILE)) {
+    return { customPresets: [], customCategories: { skill: [], plugin: [] } };
+  }
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(STATE_FILE, 'utf8')));
+    return {
+      customPresets: Array.isArray(parsed.customPresets) ? parsed.customPresets : [],
+      customCategories: {
+        skill: Array.isArray(parsed.customCategories?.skill) ? parsed.customCategories.skill : [],
+        plugin: Array.isArray(parsed.customCategories?.plugin) ? parsed.customCategories.plugin : [],
+      },
+    };
+  } catch {
+    return { customPresets: [], customCategories: { skill: [], plugin: [] } };
+  }
+}
+
 export function scanVault() {
   ensureVaultDirs();
+  const customMeta = loadCustomMeta();
+  const dynamicLabels = { ...CATEGORY_LABELS };
+  for (const c of [...customMeta.customCategories.skill, ...customMeta.customCategories.plugin]) {
+    if (c?.id && c?.label) dynamicLabels[c.id] = c.label;
+  }
   const globalSkillSet = new Set(listDirNames(GLOBAL_SKILLS_DIR));
   const globalPluginSet = new Set(listDirNames(GLOBAL_PLUGINS_DIR));
 
@@ -186,7 +209,7 @@ export function scanVault() {
         dirName,
         name: fm.name || dirName,
         category: cat,
-        categoryLabel: CATEGORY_LABELS[cat] || cat,
+        categoryLabel: dynamicLabels[cat] || cat,
         description: fm.description || '',
         frontmatterChars: fm.frontmatterChars,
         skillCount: 1,
@@ -229,7 +252,7 @@ export function scanVault() {
         dirName,
         name: displayName,
         category: cat,
-        categoryLabel: CATEGORY_LABELS[cat] || cat,
+        categoryLabel: dynamicLabels[cat] || cat,
         description,
         frontmatterChars: totalChars,
         skillCount: skillFiles.length,
@@ -283,18 +306,37 @@ export function scanVault() {
   skills.sort((a, b) => a.category.localeCompare(b.category) || a.dirName.localeCompare(b.dirName));
   plugins.sort((a, b) => a.category.localeCompare(b.category) || a.dirName.localeCompare(b.dirName));
 
+  const customSkillCatIds = customMeta.customCategories.skill.map((c) => c.id);
+  const customPluginCatIds = customMeta.customCategories.plugin.map((c) => c.id);
+
   return {
     vaultRoot: VAULT_ROOT,
     skills,
     plugins,
     categories: {
-      skill: [...new Set([...Object.keys(CATEGORY_LABELS).filter((k) => ['google-cloud', 'documents', 'design-creative', 'tools-assistant', 'uncategorized'].includes(k)), ...skillCategories])].map((id) => ({
+      skill: [
+        ...new Set([
+          ...Object.keys(CATEGORY_LABELS).filter((k) =>
+            ['google-cloud', 'documents', 'design-creative', 'tools-assistant', 'uncategorized'].includes(k)
+          ),
+          ...skillCategories,
+          ...customSkillCatIds,
+        ]),
+      ].map((id) => ({
         id,
-        label: CATEGORY_LABELS[id] || id,
+        label: dynamicLabels[id] || id,
       })),
-      plugin: [...new Set([...Object.keys(CATEGORY_LABELS).filter((k) => ['science-bio', 'google-dev', 'google-workspace', 'dev-media', 'uncategorized'].includes(k)), ...pluginCategories])].map((id) => ({
+      plugin: [
+        ...new Set([
+          ...Object.keys(CATEGORY_LABELS).filter((k) =>
+            ['science-bio', 'google-dev', 'google-workspace', 'dev-media', 'uncategorized'].includes(k)
+          ),
+          ...pluginCategories,
+          ...customPluginCatIds,
+        ]),
+      ].map((id) => ({
         id,
-        label: CATEGORY_LABELS[id] || id,
+        label: dynamicLabels[id] || id,
       })),
     },
     globalSummary: {
@@ -305,7 +347,10 @@ export function scanVault() {
       globalSkills,
       globalPlugins,
     },
-    presets: DEFAULT_PRESETS,
+    presets: [
+      ...DEFAULT_PRESETS.map((p) => ({ ...p, isCustom: false })),
+      ...customMeta.customPresets.map((p) => ({ ...p, isCustom: true })),
+    ],
     limits: {
       safeChars: BUDGET_SAFE_CHARS,
       maxChars: BUDGET_MAX_CHARS,

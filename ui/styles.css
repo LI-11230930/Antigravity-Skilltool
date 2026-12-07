@@ -375,6 +375,40 @@ input[type="text"]:focus, select:focus {
   flex-wrap: wrap;
 }
 
+.chip-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  border: 1px solid var(--border);
+}
+.chip-check input { margin: 0; cursor: pointer; }
+.chip-check.ok { background: var(--ok-bg); color: var(--ok); border-color: rgba(137, 180, 130, 0.35); }
+.chip-check.danger { background: var(--danger-bg); color: var(--danger); border-color: rgba(234, 105, 98, 0.35); }
+.chip-check.warn { background: var(--warn-bg); color: var(--warn); border-color: rgba(216, 166, 87, 0.35); }
+.chip-check.unchecked { opacity: 0.42; text-decoration: line-through; }
+
+.pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.pill-del {
+  background: transparent;
+  border: none;
+  color: var(--fg-3);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.pill-del:hover { color: var(--danger); background: var(--danger-bg); }
+
 .empty {
   text-align: center;
   padding: 28px 16px;

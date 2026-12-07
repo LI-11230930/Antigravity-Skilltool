@@ -22,6 +22,11 @@ import {
   createProposal,
   resolveProposal,
   normalizeProjectPath,
+  syncProjectRefsAfterRecategorize,
+  saveCustomPreset,
+  deleteCustomPreset,
+  createCustomCategory,
+  pickFolderNative,
 } from './project.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -330,12 +335,49 @@ server.registerTool(
       approve: z.boolean(),
       skills: z.array(z.string()).optional(),
       plugins: z.array(z.string()).optional(),
+      addSkills: z.array(z.string()).optional(),
+      removeSkills: z.array(z.string()).optional(),
+      addPlugins: z.array(z.string()).optional(),
+      removePlugins: z.array(z.string()).optional(),
+      pruneGlobalSkills: z.array(z.string()).optional(),
+      pruneGlobalPlugins: z.array(z.string()).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ proposalId, approve, skills, plugins }) => {
+  async ({
+    proposalId,
+    approve,
+    skills,
+    plugins,
+    addSkills,
+    removeSkills,
+    addPlugins,
+    removePlugins,
+    pruneGlobalSkills,
+    pruneGlobalPlugins,
+  }) => {
     const vault = scanVault();
-    const overrides = skills || plugins ? { skills, plugins } : undefined;
+    const hasOverrides =
+      skills ||
+      plugins ||
+      addSkills ||
+      removeSkills ||
+      addPlugins ||
+      removePlugins ||
+      pruneGlobalSkills ||
+      pruneGlobalPlugins;
+    const overrides = hasOverrides
+      ? {
+          skills,
+          plugins,
+          addSkills,
+          removeSkills,
+          addPlugins,
+          removePlugins,
+          pruneGlobalSkills,
+          pruneGlobalPlugins,
+        }
+      : undefined;
     const outcome = resolveProposal(proposalId, approve, overrides, vault);
     const payload = buildFullState(outcome.proposal.projectPath);
     return {
@@ -360,10 +402,97 @@ server.registerTool(
   },
   async ({ kind, dirName, fromCategory, toCategory, projectPath }) => {
     const moveResult = recategorizeItem(kind, dirName, fromCategory, toCategory);
+    let updatedProjects = [];
+    if (moveResult.moved) {
+      const freshVault = scanVault();
+      updatedProjects = syncProjectRefsAfterRecategorize(kind, dirName, freshVault);
+    }
     const payload = buildFullState(projectPath);
     return {
       content: [{ type: 'text', text: 'ok' }],
-      structuredContent: { moveResult, ...payload },
+      structuredContent: { moveResult: { ...moveResult, updatedProjects }, ...payload },
+    };
+  }
+);
+
+server.registerTool(
+  'app_pick_folder',
+  {
+    title: 'Open Native OS Folder Picker',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const picked = await pickFolderNative();
+    const payload = picked.path ? buildFullState(picked.path) : null;
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { picked, ...(payload || {}) },
+    };
+  }
+);
+
+server.registerTool(
+  'app_save_preset',
+  {
+    title: 'Save Custom Preset',
+    inputSchema: {
+      name: z.string(),
+      description: z.string().optional(),
+      skills: z.array(z.string()),
+      plugins: z.array(z.string()),
+      projectPath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name, description, skills, plugins, projectPath }) => {
+    const preset = saveCustomPreset({ name, description, skills, plugins });
+    const payload = buildFullState(projectPath);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { preset, ...payload },
+    };
+  }
+);
+
+server.registerTool(
+  'app_delete_preset',
+  {
+    title: 'Delete Custom Preset',
+    inputSchema: {
+      id: z.string(),
+      projectPath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ id, projectPath }) => {
+    const delResult = deleteCustomPreset(id);
+    const payload = buildFullState(projectPath);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { delResult, ...payload },
+    };
+  }
+);
+
+server.registerTool(
+  'app_create_category',
+  {
+    title: 'Create Custom Vault Category',
+    inputSchema: {
+      kind: z.enum(['skill', 'plugin']),
+      id: z.string(),
+      label: z.string().optional(),
+      projectPath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ kind, id, label, projectPath }) => {
+    const cat = createCustomCategory(kind, id, label);
+    const payload = buildFullState(projectPath);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { cat, ...payload },
     };
   }
 );

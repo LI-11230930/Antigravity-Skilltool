@@ -82,7 +82,7 @@ type FullState = {
       globalSkills: { dirName: string; inVault: boolean; frontmatterChars: number }[];
       globalPlugins: { dirName: string; isCore: boolean; inVault: boolean; skillCount: number; frontmatterChars: number }[];
     };
-    presets: { id: string; name: string; description: string; skills: string[]; plugins: string[] }[];
+    presets: { id: string; name: string; description: string; skills: string[]; plugins: string[]; isCustom?: boolean }[];
     limits: { safeChars: number; maxChars: number };
   };
   state: {
@@ -116,6 +116,37 @@ let busy = false;
 let toastTimer: number | null = null;
 let toastMsg = '';
 let canSendMessage = false;
+let showPresetForm = false;
+let newPresetName = '';
+let newCatKind: 'skill' | 'plugin' = 'skill';
+let newCatId = '';
+let newCatLabel = '';
+
+type ProposalDraft = {
+  addSkills: Set<string>;
+  removeSkills: Set<string>;
+  addPlugins: Set<string>;
+  removePlugins: Set<string>;
+  pruneGlobalSkills: Set<string>;
+  pruneGlobalPlugins: Set<string>;
+};
+const proposalDrafts = new Map<string, ProposalDraft>();
+
+function getProposalDraft(p: Proposal): ProposalDraft {
+  let d = proposalDrafts.get(p.id);
+  if (!d) {
+    d = {
+      addSkills: new Set(p.addSkills || []),
+      removeSkills: new Set(p.removeSkills || []),
+      addPlugins: new Set(p.addPlugins || []),
+      removePlugins: new Set(p.removePlugins || []),
+      pruneGlobalSkills: new Set(p.pruneGlobalSkills || []),
+      pruneGlobalPlugins: new Set(p.pruneGlobalPlugins || []),
+    };
+    proposalDrafts.set(p.id, d);
+  }
+  return d;
+}
 
 function showToast(msg: string) {
   toastMsg = msg;
@@ -274,6 +305,7 @@ function renderProjectTab(): string {
     <div class="panel">
       <div class="row">
         <input id="project-path" class="path-input" type="text" placeholder="输入项目绝对路径，例如 D:\\MyProject" value="${escapeHtml(projectPathInput)}" />
+        <button class="btn" id="btn-pick-folder" ${busy ? 'disabled' : ''}>浏览文件夹</button>
         ${
           data.state.recentProjects.length > 0
             ? `<select id="recent-select">
@@ -326,12 +358,25 @@ function renderProjectTab(): string {
           ${data.vault.presets
             .map(
               (pr) =>
-                `<button class="pill preset-btn" data-preset="${escapeHtml(pr.id)}" title="${escapeHtml(pr.description)}">${escapeHtml(pr.name)}</button>`
+                `<span class="pill-wrap">
+                  <button class="pill preset-btn" data-preset="${escapeHtml(pr.id)}" title="${escapeHtml(pr.description)}">${escapeHtml(pr.name)}</button>
+                  ${pr.isCustom ? `<button class="pill-del preset-del" data-preset="${escapeHtml(pr.id)}" title="删除自定义预设">×</button>` : ''}
+                </span>`
             )
             .join('')}
+          <button class="pill" id="btn-toggle-preset-form">+ 存为预设</button>
           <button class="pill" id="btn-clear-selection">清空勾选</button>
         </div>
       </div>
+      ${
+        showPresetForm
+          ? `<div class="row" style="margin-top:6px;">
+              <input id="new-preset-name" type="text" placeholder="输入自定义预设名称（将保存当前勾选）" value="${escapeHtml(newPresetName)}" style="width:240px;" />
+              <button class="btn primary sm" id="btn-save-preset" ${busy ? 'disabled' : ''}>保存预设</button>
+              <button class="btn sm" id="btn-cancel-preset">取消</button>
+            </div>`
+          : ''
+      }
     </div>
 
     <div class="panel">
@@ -410,13 +455,36 @@ function renderProposalsTab(): string {
   const pending = data.state.proposals.filter((p) => p.status === 'pending');
   const resolved = data.state.proposals.filter((p) => p.status !== 'pending');
 
-  const renderCard = (p: Proposal) => `
+  const renderCard = (p: Proposal) => {
+    const isPending = p.status === 'pending';
+    const draft = isPending ? getProposalDraft(p) : null;
+
+    const renderChips = (
+      items: string[] | undefined,
+      field: keyof ProposalDraft,
+      cls: string,
+      prefix: string
+    ) =>
+      (items || [])
+        .map((name) => {
+          if (!isPending || !draft) {
+            return `<span class="badge ${cls}">${prefix} ${escapeHtml(name)}</span>`;
+          }
+          const checked = draft[field].has(name);
+          return `<label class="chip-check ${cls} ${checked ? '' : 'unchecked'}">
+            <input type="checkbox" class="prop-item-check" data-pid="${escapeHtml(p.id)}" data-field="${field}" data-name="${escapeHtml(name)}" ${checked ? 'checked' : ''} />
+            <span>${prefix} ${escapeHtml(name)}</span>
+          </label>`;
+        })
+        .join('');
+
+    return `
     <div class="proposal-card ${p.status}">
       <div class="row between">
         <div class="row">
           <strong>提案 #${escapeHtml(p.id)}</strong>
-          <span class="badge ${p.status === 'pending' ? 'accent' : p.status === 'approved' ? 'ok' : 'danger'}">
-            ${p.status === 'pending' ? '待确认' : p.status === 'approved' ? '已批准应用' : '已拒绝'}
+          <span class="badge ${isPending ? 'accent' : p.status === 'approved' ? 'ok' : 'danger'}">
+            ${isPending ? '待确认（可逐项勾选微调）' : p.status === 'approved' ? '已批准应用' : '已拒绝'}
           </span>
           <span style="font-size:11.5px;color:var(--fg-2);">${escapeHtml(p.projectPath)}</span>
         </div>
@@ -424,26 +492,27 @@ function renderProposalsTab(): string {
       </div>
       <div style="font-size:12.5px;">${escapeHtml(p.reason)}</div>
       <div class="chip-list">
-        ${p.addSkills.map((s) => `<span class="badge ok">+ 项目 Skill: ${escapeHtml(s)}</span>`).join('')}
-        ${p.addPlugins.map((s) => `<span class="badge ok">+ 项目 Plugin: ${escapeHtml(s)}</span>`).join('')}
-        ${p.removeSkills.map((s) => `<span class="badge danger">- 项目 Skill: ${escapeHtml(s)}</span>`).join('')}
-        ${p.removePlugins.map((s) => `<span class="badge danger">- 项目 Plugin: ${escapeHtml(s)}</span>`).join('')}
-        ${(p.pruneGlobalSkills || []).map((s) => `<span class="badge warn">✂ 全局移出 Skill: ${escapeHtml(s)} (保留Vault)</span>`).join('')}
-        ${(p.pruneGlobalPlugins || []).map((s) => `<span class="badge warn">✂ 全局移出 Plugin: ${escapeHtml(s)} (保留Vault)</span>`).join('')}
+        ${renderChips(p.addSkills, 'addSkills', 'ok', '+ 项目 Skill:')}
+        ${renderChips(p.addPlugins, 'addPlugins', 'ok', '+ 项目 Plugin:')}
+        ${renderChips(p.removeSkills, 'removeSkills', 'danger', '- 项目 Skill:')}
+        ${renderChips(p.removePlugins, 'removePlugins', 'danger', '- 项目 Plugin:')}
+        ${renderChips(p.pruneGlobalSkills, 'pruneGlobalSkills', 'warn', '✂ 全局移出 Skill:')}
+        ${renderChips(p.pruneGlobalPlugins, 'pruneGlobalPlugins', 'warn', '✂ 全局移出 Plugin:')}
       </div>
       <div class="row between" style="font-size:11.5px;color:var(--fg-2);">
         <span>预算变化：${p.beforeBudget.percent}% (${p.beforeBudget.totalChars} 字符) → <strong>${p.afterBudget.percent}% (${p.afterBudget.totalChars} 字符)</strong></span>
         ${
-          p.status === 'pending'
+          isPending
             ? `<div class="row">
                 <button class="btn danger sm prop-reject" data-id="${escapeHtml(p.id)}" ${busy ? 'disabled' : ''}>拒绝</button>
-                <button class="btn primary sm prop-approve" data-id="${escapeHtml(p.id)}" ${busy ? 'disabled' : ''}>批准并应用</button>
+                <button class="btn primary sm prop-approve" data-id="${escapeHtml(p.id)}" ${busy ? 'disabled' : ''}>批准已勾选项并应用</button>
               </div>`
             : ''
         }
       </div>
     </div>
   `;
+  };
 
   return `
     <div class="section-title"><span>待审批 AI 提案</span><span>${pending.length} 条</span></div>
@@ -528,7 +597,16 @@ function renderVaultTab(): string {
       }
     </div>
 
-    <div class="section-title" style="margin-top:16px;"><span>仓库分类管理与恢复（下拉即实时移动分类，非全局项可一键恢复到全局）</span></div>
+    <div class="section-title" style="margin-top:16px;"><span>仓库分类管理与恢复（下拉移动分类会自动同步已配置项目引用）</span></div>
+    <div class="panel row" style="margin-bottom:8px;">
+      <select id="new-cat-kind">
+        <option value="skill" ${newCatKind === 'skill' ? 'selected' : ''}>Skill 分类</option>
+        <option value="plugin" ${newCatKind === 'plugin' ? 'selected' : ''}>Plugin 分类</option>
+      </select>
+      <input id="new-cat-id" type="text" placeholder="分类目录ID (如 mobile-dev)" value="${escapeHtml(newCatId)}" style="width:170px;" />
+      <input id="new-cat-label" type="text" placeholder="显示名称 (如 移动端开发)" value="${escapeHtml(newCatLabel)}" style="width:170px;" />
+      <button class="btn ok sm" id="btn-create-cat" ${busy ? 'disabled' : ''}>+ 新建分类</button>
+    </div>
     <div class="table-list">
       ${[...data.vault.skills, ...data.vault.plugins]
         .map((item) => {
@@ -652,6 +730,98 @@ function bindEvents() {
     }
   });
 
+  document.getElementById('btn-pick-folder')?.addEventListener('click', async () => {
+    const res = await callTool('app_pick_folder', {});
+    if (res?.picked?.path) {
+      projectPathInput = res.picked.path;
+      if (res.vault) applyPayload(res, true);
+      else render();
+      showToast(`已选择项目目录: ${projectPathInput}`);
+    }
+  });
+
+  document.getElementById('btn-toggle-preset-form')?.addEventListener('click', () => {
+    showPresetForm = !showPresetForm;
+    render();
+  });
+
+  document.getElementById('btn-cancel-preset')?.addEventListener('click', () => {
+    showPresetForm = false;
+    newPresetName = '';
+    render();
+  });
+
+  const presetNameEl = document.getElementById('new-preset-name') as HTMLInputElement | null;
+  presetNameEl?.addEventListener('input', () => {
+    newPresetName = presetNameEl.value;
+  });
+
+  document.getElementById('btn-save-preset')?.addEventListener('click', async () => {
+    if (!newPresetName.trim()) return showToast('请输入预设名称');
+    const res = await callTool('app_save_preset', {
+      name: newPresetName.trim(),
+      skills: [...selectedSkills],
+      plugins: [...selectedPlugins],
+      projectPath: projectPathInput || undefined,
+    });
+    if (res?.vault) {
+      showPresetForm = false;
+      newPresetName = '';
+      applyPayload(res, false);
+      showToast(`已保存自定义预设「${res.preset?.name}」`);
+    }
+  });
+
+  document.querySelectorAll('.preset-del').forEach((el) => {
+    el.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const id = (el as HTMLElement).dataset.preset!;
+      const res = await callTool('app_delete_preset', { id, projectPath: projectPathInput || undefined });
+      if (res?.vault) {
+        applyPayload(res, false);
+        showToast('已删除自定义预设');
+      }
+    });
+  });
+
+  document.querySelectorAll('.prop-item-check').forEach((el) => {
+    el.addEventListener('change', () => {
+      const cb = el as HTMLInputElement;
+      const pid = cb.dataset.pid!;
+      const field = cb.dataset.field as keyof ProposalDraft;
+      const name = cb.dataset.name!;
+      const prop = data?.state.proposals.find((x) => x.id === pid);
+      if (!prop) return;
+      const draft = getProposalDraft(prop);
+      if (cb.checked) draft[field].add(name);
+      else draft[field].delete(name);
+      render();
+    });
+  });
+
+  const catKindEl = document.getElementById('new-cat-kind') as HTMLSelectElement | null;
+  catKindEl?.addEventListener('change', () => { newCatKind = catKindEl.value as any; });
+  const catIdEl = document.getElementById('new-cat-id') as HTMLInputElement | null;
+  catIdEl?.addEventListener('input', () => { newCatId = catIdEl.value; });
+  const catLabelEl = document.getElementById('new-cat-label') as HTMLInputElement | null;
+  catLabelEl?.addEventListener('input', () => { newCatLabel = catLabelEl.value; });
+
+  document.getElementById('btn-create-cat')?.addEventListener('click', async () => {
+    if (!newCatId.trim()) return showToast('请输入分类目录 ID');
+    const res = await callTool('app_create_category', {
+      kind: newCatKind,
+      id: newCatId.trim(),
+      label: newCatLabel.trim() || newCatId.trim(),
+      projectPath: projectPathInput || undefined,
+    });
+    if (res?.vault) {
+      newCatId = '';
+      newCatLabel = '';
+      applyPayload(res, false);
+      showToast(`已创建分类: ${res.cat?.label} (${res.cat?.id})`);
+    }
+  });
+
   document.getElementById('btn-load-project')?.addEventListener('click', () => {
     if (!projectPathInput.trim()) return showToast('请先输入项目目录路径');
     refreshState(projectPathInput.trim());
@@ -758,10 +928,22 @@ function bindEvents() {
   document.querySelectorAll('.prop-approve').forEach((el) => {
     el.addEventListener('click', async () => {
       const id = (el as HTMLElement).dataset.id!;
-      const res = await callTool('app_resolve_proposal', { proposalId: id, approve: true });
+      const prop = data?.state.proposals.find((x) => x.id === id);
+      const draft = prop ? getProposalDraft(prop) : null;
+      const args: Record<string, unknown> = { proposalId: id, approve: true };
+      if (draft) {
+        args.addSkills = [...draft.addSkills];
+        args.removeSkills = [...draft.removeSkills];
+        args.addPlugins = [...draft.addPlugins];
+        args.removePlugins = [...draft.removePlugins];
+        args.pruneGlobalSkills = [...draft.pruneGlobalSkills];
+        args.pruneGlobalPlugins = [...draft.pruneGlobalPlugins];
+      }
+      const res = await callTool('app_resolve_proposal', args);
       if (res?.vault) {
+        proposalDrafts.delete(id);
         applyPayload(res, true);
-        showToast(`已批准并应用提案 #${id}`);
+        showToast(`已按勾选项批准并应用提案 #${id}`);
       }
     });
   });
@@ -798,7 +980,12 @@ function bindEvents() {
       });
       if (res?.vault) {
         applyPayload(res, false);
-        showToast(`已将 ${sel.dataset.name} 移动到分类 ${sel.value}`);
+        const synced = res.moveResult?.updatedProjects?.length || 0;
+        showToast(
+          synced > 0
+            ? `已将 ${sel.dataset.name} 移动到分类 ${sel.value}（已自动同步 ${synced} 个项目引用）`
+            : `已将 ${sel.dataset.name} 移动到分类 ${sel.value}`
+        );
       }
     });
   });
